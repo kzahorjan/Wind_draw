@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drift</title>
+<style>
+  body { margin: 0; background: white; }
+  canvas { border: 1px solid black; margin: 12px; touch-action: none; display: block; width: calc(100vw - 26px); height: calc(100dvh - 54px); }
+  footer { margin: -6px 12px 0; display:flex; align-items:center; gap:12px; font:12px system-ui; color:#444 }
+  button, a { color:inherit; font:inherit }
+  button { background:none; border:none; padding:5px 0; cursor:pointer }
+  button:hover { text-decoration:underline }
+  a { margin-left:auto }
+  @media(max-width:420px) { footer { font-size:11px; gap:6px } }
+</style>
+<canvas aria-label="Move the pointer or drag to guide a growing thread. Press and hold to lengthen it. Press R to reset."></canvas>
+<footer>
+  <span id="place" hidden aria-live="polite"></span>
+  <button id="weather" aria-live="polite" title="Share approximate coordinates with Open-Meteo">Use local wind</button>
+  <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a>
+</footer>
+<script>
+const place = document.querySelector('#place');
+const weather = document.querySelector('#weather');
+let windX=0, windY=0, active=false, session=0, refresh;
+function stopWeather(message) {
+  session++;
+  clearTimeout(refresh);
+  active=false;
+  windX=windY=0;
+  place.hidden=true;
+  place.textContent='';
+  weather.textContent=message;
+  weather.title='Share approximate coordinates with Open-Meteo';
+}
+async function loadWind(id, url) {
+  try {
+    const response=await fetch(url,{signal:AbortSignal.timeout(10000)});
+    if (!response.ok) throw Error();
+    const {wind_speed_10m:speed,wind_direction_10m:degrees}=(await response.json()).current;
+    if (id!==session) return;
+    if (!Number.isFinite(speed)||!Number.isFinite(degrees)||speed<0) throw Error();
+    // Meteorological bearings point upwind. Canvas y increases southward.
+    const angle=degrees*Math.PI/180;
+    const strength=Math.min(speed,60)/60;
+    windX=-Math.sin(angle)*strength;
+    windY=Math.cos(angle)*strength;
+    const from=['N','NE','E','SE','S','SW','W','NW'][Math.round(degrees/45)%8];
+    weather.textContent=from+' '+Math.round(speed)+' km/h ×';
+    refresh=setTimeout(()=>loadWind(id,url),900000);
+  } catch {
+    if (id===session) stopWeather('Wind unavailable · Retry');
+  }
+}
+weather.onclick=()=>{
+  if (active) return stopWeather('Use local wind');
+  active=true;
+  const id=++session;
+  weather.textContent='Locating… ×';
+  weather.title='Turn off local wind';
+  const unavailable=()=>{if(id===session) stopWeather('Location blocked · Retry')};
+  if (!navigator.geolocation) return unavailable();
+  navigator.geolocation.getCurrentPosition(({coords})=>{
+    if (id!==session) return;
+    weather.textContent='Loading wind… ×';
+    const lat=coords.latitude.toFixed(2), lon=coords.longitude.toFixed(2);
+    place.textContent=Math.abs(lat).toFixed(2)+'°'+(lat<0?'S':'N')+' '+
+                      Math.abs(lon).toFixed(2)+'°'+(lon<0?'W':'E');
+    place.hidden=false;
+    loadWind(id,'https://api.open-meteo.com/v1/forecast?latitude='+lat+'&longitude='+lon+'&current=wind_speed_10m,wind_direction_10m');
+  },unavailable,{timeout:12000,maximumAge:600000});
+};
+
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d');
+let count = 0, held = null, width, height;
+const dt = 1/60;
+let phase = Math.random()*Math.PI*2;
+let points = [], anchor, lengthPerLink, growth = 0;
+
+function resize() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.round(w * devicePixelRatio);
+  canvas.height = Math.round(h * devicePixelRatio);
+  ctx.scale(canvas.width/w, canvas.height/h);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'black';
+  ctx.lineCap = 'round';
+  if (points.length) {
+    for (const p of [...points,anchor]) {
+      p.x *= w/width;
+      p.y *= h/height;
+      p.oldX=p.x;
+      p.oldY=p.y;
+    }
+  }
+  width=w;
+  height=h;
+  lengthPerLink = Math.sqrt(w*h/4800);
+  if (points.length) return;
+  anchor={x:w/2,y:h/2};
+  points=[{...anchor}];
+}
+function confine(p) {
+  p.x = Math.max(1,Math.min(width-1,p.x));
+  p.y = Math.max(1,Math.min(height-1,p.y));
+}
+function follow(e) {
+  const box = canvas.getBoundingClientRect();
+  anchor.x = e.clientX - box.left - canvas.clientLeft;
+  anchor.y = e.clientY - box.top - canvas.clientTop;
+  confine(anchor);
+}
+canvas.addEventListener('pointermove', e => {
+  if (held === null || held === e.pointerId) follow(e);
+});
+canvas.addEventListener('pointerdown', e => {
+  if (held !== null || e.button !== 0) return;
+  held = e.pointerId;
+  canvas.setPointerCapture(held);
+  follow(e);
+});
+for (const event of ['pointerup','pointercancel','lostpointercapture']) {
+  canvas.addEventListener(event, e => {
+    if (held === e.pointerId) held = null;
+  });
+}
+addEventListener('blur', () => { held = null; });
+addEventListener('resize', resize);
+resize();
+
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() !== 'r' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  held = null;
+  count = growth = elapsed = 0;
+  points = [{...anchor}];
+  phase = Math.random()*Math.PI*2;
+  ctx.clearRect(0,0,width,height);
+});
+
+function simulate() {
+  // Insert slack along the strand so bends grow throughout the frame.
+  growth += held !== null ? dt*120 : 0;
+  let additions=Math.floor(growth);
+  growth-=additions;
+
+  while (additions--) {
+    if (count === 0) {
+      const x=anchor.x+lengthPerLink*Math.cos(phase);
+      const y=anchor.y+lengthPerLink*Math.sin(phase);
+      points.push({x,y,oldX:x,oldY:y,fromX:anchor.x,fromY:anchor.y});
+      count=1;
+      continue;
+    }
+    const i=1+Math.floor(Math.random()*count);
+    const a=points[i-1], b=points[i], k=(Math.random()-0.5)*0.46;
+    const x=(a.x+b.x)/2+k*(a.y-b.y), y=(a.y+b.y)/2+k*(b.x-a.x);
+    points.splice(i,0,{x,y,oldX:x,oldY:y});
+    count++;
+  }
+  Object.assign(points[0],anchor);
+  const force=lengthPerLink*0.12*0.35;
+  const gap=lengthPerLink*Math.min(7,Math.max(1.7,5800/count));
+  const cols=Math.ceil(width/gap)+3;
+  const grid=new Map();
+  for(let i=1;i<=count;i++) {
+    const p=points[i], {x,y}=p;
+    const a=points[i-1], b=points[i+1] || p;
+    p.x+=0.94*(x-p.oldX)+0.085*(a.x+b.x-2*x);
+    p.y+=0.94*(y-p.oldY)+0.085*(a.y+b.y-2*y);
+    p.x+=windX*force;
+    p.y+=windY*force;
+    p.oldX=x;
+    p.oldY=y;
+    // Local repulsion keeps adjacent loops from bunching together.
+    const key=Math.floor(x/gap)+cols*Math.floor(y/gap);
+    for(let row=-1;row<=1;row++) for(let col=-1;col<=1;col++) {
+      const bucket=grid.get(key+row*cols+col);
+      if(!bucket) continue;
+      for(const j of bucket) {
+        if(i-j<3) continue;
+        const q=points[j], dx=p.x-q.x, dy=p.y-q.y;
+        const d=Math.sqrt(dx*dx+dy*dy);
+        if(d>=gap || !d) continue;
+        const f=0.024*(gap-d)/d;
+        p.x+=dx*f; p.y+=dy*f;
+        q.x-=dx*f; q.y-=dy*f;
+      }
+    }
+    if(!grid.has(key)) grid.set(key,[]);
+    grid.get(key).push(i);
+  }
+  // Share tension between neighbors while keeping the first point pinned.
+  for (let pass=0;pass<6;pass++) {
+    for (let i=1;i<=count;i++) {
+      const a=points[i-1], b=points[i];
+      const dx=b.x-a.x, dy=b.y-a.y;
+      const correction = (1-lengthPerLink/(Math.hypot(dx,dy)||1))*(i===1?1:0.5);
+      if (i>1) {
+        a.x += dx*correction;
+        a.y += dy*correction;
+      }
+      b.x -= dx*correction;
+      b.y -= dy*correction;
+      if (b.x<1 || b.x>width-1) b.oldX=Math.max(1,Math.min(width-1,b.x))+0.55*(b.x-b.oldX);
+      if (b.y<1 || b.y>height-1) b.oldY=Math.max(1,Math.min(height-1,b.y))+0.55*(b.y-b.oldY);
+      confine(b);
+      if (i>1) confine(a);
+    }
+  }
+}
+
+const playbackRate = 0.1;
+let previous=performance.now(), elapsed=0;
+function draw(now) {
+  elapsed += playbackRate * Math.min(0.05, (now-previous)/1000);
+  previous=now;
+  while (elapsed>=dt) {
+    for (const p of points) { p.fromX=p.x; p.fromY=p.y; }
+    simulate();
+    elapsed-=dt;
+  }
+  const t = elapsed/dt;
+  for (const p of points) {
+    p.drawX=p.x+((p.fromX ?? p.x)-p.x)*(1-t);
+    p.drawY=p.y+((p.fromY ?? p.y)-p.y)*(1-t);
+  }
+  ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+  ctx.beginPath();
+  // Smooth only the rendered positions, keeping both endpoints fixed.
+  points[0].drawX=anchor.x;
+  points[0].drawY=anchor.y;
+  for (let pass=0; pass<2; pass++) {
+    let x=anchor.x, y=anchor.y;
+    for (let i=1; i<count; i++) {
+      const p=points[i], next=points[i+1];
+      const px=p.drawX, py=p.drawY;
+      p.drawX=(x+2*px+next.drawX)/4;
+      p.drawY=(y+2*py+next.drawY)/4;
+      x=px;
+      y=py;
+    }
+  }
+  ctx.lineJoin='round';
+  ctx.moveTo(anchor.x,anchor.y);
+  for (let i=1;i<count;i++) {
+    const a=points[i], b=points[i+1];
+    ctx.quadraticCurveTo(a.drawX,a.drawY,(a.drawX+b.drawX)/2,(a.drawY+b.drawY)/2);
+  }
+  ctx.lineTo(points[count].drawX,points[count].drawY);
+  if (count) ctx.stroke();
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</html>
